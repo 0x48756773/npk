@@ -272,7 +272,7 @@ async function getAZsWithQuota() {
 	const offeringsPromises = regions.reduce((offerings, region) => {
 		const ec2 = new aws.EC2({ region });
 
-		offerings.push(ec2.describeInstanceTypeOfferings({
+		offerings.push(describeAllInstanceTypeOfferings(ec2, {
 			LocationType: "availability-zone",
 			Filters: [
 				{
@@ -280,8 +280,8 @@ async function getAZsWithQuota() {
 					Values: Object.keys(instanceTypesToGpu)
 				}
 			]
-		}).promise().then((data) => {
-			data.InstanceTypeOfferings
+		}).then((instanceTypeOfferings) => {
+			instanceTypeOfferings
 				.map(offering => {
 					const gpu = instanceTypesToGpu[offering.InstanceType];
 
@@ -292,7 +292,7 @@ async function getAZsWithQuota() {
 					instanceAvailabilityInRegions[gpu][region][offering.InstanceType].push(offering.Location);
 				});
 		}).catch(e => {
-			console.log(`[-] Unable to get instance support for ${region}, but this isn't fatal.`);
+			console.log(`[-] Unable to get instance support for ${region}, but this isn't fatal. ${e}`);
 			regions = regions.filter(r => r != region);
 		}));
 
@@ -300,6 +300,15 @@ async function getAZsWithQuota() {
 	}, []);
 
 	await Promise.all(offeringsPromises);
+
+	// Every family is offered in several regions, so one with none means the lookups above
+	// failed or came back short. It would be missing from the campaign builder, so say so here.
+	Object.keys(families)
+		.filter(gpu => !instanceAvailabilityInRegions[gpu])
+		.forEach(gpu => {
+			console.log(`[!] No region was found offering ${gpu} (${Object.keys(families[gpu].instances).join(", ")}).`);
+			console.log(`    It won't be available in the campaign builder. Check for 'Unable to get instance support' above, then rerun.`);
+		});
 
 	result.familyRegions = instanceAvailabilityInRegions;
 
@@ -412,6 +421,23 @@ async function describeAllSubnets(ec2, vpcId) {
 	} while (nextToken);
 
 	return subnets;
+}
+
+// DescribeInstanceTypeOfferings is paginated. Follow NextToken so a response that runs past one
+// page can't quietly drop instance types.
+async function describeAllInstanceTypeOfferings(ec2, params) {
+	const offerings = [];
+	let nextToken;
+
+	do {
+		const page = await ec2.describeInstanceTypeOfferings(Object.assign({ MaxResults: 1000 }, params,
+			nextToken ? { NextToken: nextToken } : {})).promise();
+
+		offerings.push(...(page.InstanceTypeOfferings ?? []));
+		nextToken = page.NextToken;
+	} while (nextToken);
+
+	return offerings;
 }
 
 // On-Demand rates are published, flat, and change rarely, so they're resolved once at deploy
