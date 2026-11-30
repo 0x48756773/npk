@@ -1288,7 +1288,9 @@ local regionKeys = std.objectFields(settings.regions);
 		}
 	}
 } + {
-	['vpc-%s.tf.json' % region]: vpc.public_vpc("npk", region, "172.21.16.0/20", settings.regions[region], ['s3'])
+	// The VPC CIDR (172.21.16.0/20) and each subnet's CIDR come from bin/subnet_layout.js, which
+	// reads back what's already deployed so that existing subnets never move.
+	['vpc-%s.tf.json' % region]: vpc.public_vpc("npk", region, validatedSettings.vpcCidr, settings.regions[region], ['s3'], validatedSettings.subnetCidrs[region])
 	for region in regionKeys
 } + {
 	['../lambda_functions/%s/accountDetails.json' % name]: accountDetails
