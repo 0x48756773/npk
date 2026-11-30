@@ -463,6 +463,7 @@ async function getOnDemandPrices(familyRegions) {
 	}, []);
 
 	const prices = {};
+	const unpriced = [];
 
 	// Chunked rather than fully parallel; the Pricing API throttles aggressively.
 	const concurrency = 10;
@@ -470,7 +471,7 @@ async function getOnDemandPrices(familyRegions) {
 	for (let i = 0; i < pairs.length; i += concurrency) {
 		await Promise.all(pairs.slice(i, i + concurrency).map(async ([region, instanceType]) => {
 			try {
-				const products = await pricing.getProducts({
+				const products = await retryWhenThrottled(() => pricing.getProducts({
 					ServiceCode: "AmazonEC2",
 					Filters: [
 						{ Type: "TERM_MATCH", Field: "instanceType", Value: instanceType },
@@ -481,7 +482,7 @@ async function getOnDemandPrices(familyRegions) {
 						{ Type: "TERM_MATCH", Field: "capacitystatus", Value: "Used" }
 					],
 					MaxResults: 10
-				}).promise();
+				}).promise());
 
 				const price = parseOnDemandPrice(products.PriceList ?? []);
 
@@ -490,12 +491,41 @@ async function getOnDemandPrices(familyRegions) {
 					prices[region][instanceType] = price;
 				}
 			} catch (e) {
-				console.log(`[-] Unable to price ${instanceType} in ${region}, but this isn't fatal.`);
+				unpriced.push(`${instanceType} in ${region}`);
+				console.log(`[-] Unable to price ${instanceType} in ${region}, but this isn't fatal. ${e.code ?? e.name}: ${e.message}`);
 			}
 		}));
 	}
 
+	// An unpriced size is left out of the campaign builder's On-Demand list for that region,
+	// so a long list here means visibly fewer On-Demand options. Spot is unaffected.
+	if (unpriced.length > 0) {
+		console.log(`[!] ${unpriced.length} of ${pairs.length} On-Demand prices couldn't be retrieved. Those sizes won't be offered On-Demand in those regions.`);
+	}
+
 	return prices;
+}
+
+// The Pricing API rate-limits hard, and the SDK's default retries give up within about a
+// second. That is the likely reason deploys left dozens of sizes unpriced; the error is now
+// logged, so the deploy output shows whether it was. Only throttling is retried. Any other
+// error is real and is raised at once.
+async function retryWhenThrottled(call, attempts = 6) {
+	for (let attempt = 1; ; attempt++) {
+		try {
+			return await call();
+		} catch (e) {
+			const throttled = /Throttl|Rate exceeded|TooManyRequests|RequestLimitExceeded/i.test(`${e?.code} ${e?.message}`);
+
+			if (!throttled || attempt >= attempts) {
+				throw e;
+			}
+
+			// 0.5s, 1s, 2s, 4s, 8s, each with jitter so the chunk's calls don't retry in lockstep.
+			const delay = 500 * (2 ** (attempt - 1)) * (0.5 + Math.random() / 2);
+			await new Promise(resolve => setTimeout(resolve, delay));
+		}
+	}
 }
 
 // PriceList entries are JSON-encoded strings shaped as:
