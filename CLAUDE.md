@@ -465,6 +465,19 @@ separately.
   ends. This caps the possible double billing from the instant-only restriction, and logs
   whether it happened (see future work). `delete_campaign` still cancels the stored reservation
   ID, so for a campaign that ran it now usually logs a harmless failure. Its log message says so.
+- **The GPU Family list could spin forever.** Since the On-Demand change, the spinner clears only
+  once every family's price lookup settles, and nothing caught a failure. Two cases left it
+  spinning. One was a family missing from `FAMILYREGIONS` (`Object.keys(undefined)` rejects). The
+  other was a spot price call that never answered. The `settingOptions` guard then turned away
+  every retry, including the Spot/On-Demand toggle. Now each family settles on its own, spot
+  lookups are capped at 20s and run per region in parallel, and failures are listed under the GPU
+  Family card. Before, a failure looked the same as having no quota. Both models now price only
+  regions in `REGIONS`; the On-Demand list used to offer regions NPK isn't deployed in. The
+  production case was the first one, confirmed from the browser console. The discovery code had
+  not changed since it last worked, so its lookups had failed or come back short. `bin/index.js`
+  now follows `NextToken` on `DescribeInstanceTypeOfferings` and includes the error in its
+  per-region message. A family that ends up with no regions is reported at deploy time, and on the
+  GPU Family card instead of being silently hidden.
 
 Also fixed while in the area: the `Edit` tooling silently rewrote several files to CRLF.
 `.gitattributes` pins `*.sh` and `*.tpl` to `eol=lf` precisely because a CRLF in userdata fails
@@ -570,6 +583,15 @@ Then the queue, which is entirely new:
   campaign duration + 15 minutes, not unbounded. **A periodic sweeper for `active`
   reservations tagged `CampaignId` whose campaign is no longer running would close this**, and
   is the highest-value remaining gap.
+- **Subnet CIDRs depend on how many AZs a region has.** `vpc.libsonnet` sizes every subnet in a
+  region from its AZ count (`log2map`). When a region gains an AZ and the count crosses 1→2, 3→4
+  or 7→8, every subnet there changes size and has to be replaced. Terraform creates the new AZ's
+  subnet before the old ones are gone, and the apply fails with `InvalidSubnet.Conflict`. This
+  happened in 2026-11 when eu-west-2 gained eu-west-2d. A second `npm run update` converged,
+  because the first had already replaced the old subnets. If instances are running in a subnet
+  when this happens, the replacement itself fails. A durable fix would have `bin/index.js` read
+  the existing subnets' CIDRs and give a new AZ a free block of the same size, instead of
+  recomputing the whole layout.
 - **Launch-template orphans.** Templates are deleted when the monitor sees a fleet reach a
   terminal state and when `delete_campaign` runs. A fleet that ages past the monitor's 24h
   window without reaching a terminal state leaves its template behind. Harmless and free,

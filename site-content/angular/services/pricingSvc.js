@@ -47,6 +47,34 @@ angular
 				return acc;
 			}, {}),
 
+			// Every spot price lookup is capped, so a region that never answers can't hold the
+			// campaign builder on its spinner.
+			lookupTimeoutMs: 20000,
+
+			withTimeout: function(promise, ms, label) {
+				let timer;
+
+				const timeout = new Promise((resolve, reject) => {
+					timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms / 1000}s`)), ms);
+				});
+
+				return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+			},
+
+			// FAMILYREGIONS lists every region that offers a family, deployed or not. Only the
+			// regions NPK is deployed into (REGIONS) have subnets to launch into.
+			deployedRegionsFor: function(family) {
+				return Object.keys(FAMILYREGIONS?.[family] ?? {}).filter(region => !!REGIONS?.[region]);
+			},
+
+			// Every family NPK ships is offered somewhere, so one missing from FAMILYREGIONS means
+			// the deploy-time instance discovery failed for it. Say so, rather than letting it
+			// pass for a family the account has no quota for.
+			discoveryFailures: function(family) {
+				return FAMILYREGIONS?.[family] ? [] :
+					[`${family}: the last deploy found no region offering it. Rerun 'npm run update' and check its output for 'Unable to get instance support'.`];
+			},
+
 			// Spot and On-Demand quotas are separate limits, so which one applies depends on
 			// how the campaign will be provisioned.
 			quotaCodeFor: function(family, provisioningModel) {
@@ -65,9 +93,9 @@ angular
 			// this is a synchronous lookup dressed up as a promise to match the spot path.
 			getFamilyOnDemandPrices: async function(family) {
 				const quotaCode = FAMILIES[family].onDemandQuotaCode;
-				const result = { [family]: [] };
+				const result = { [family]: [], failures: this.discoveryFailures(family) };
 
-				for (let region of Object.keys(FAMILYREGIONS[family])) {
+				for (let region of this.deployedRegionsFor(family)) {
 					const quota = QUOTAS?.[region]?.[quotaCode];
 
 					if (!quota) {
@@ -102,49 +130,55 @@ angular
 				return result;
 			},
 
+			// Regions are priced in parallel, and a lookup that fails or times out drops only that
+			// instance type in that region. Each one is reported in 'failures' rather than
+			// swallowed, so the builder can say that options are missing instead of implying
+			// there's no quota.
 			getFamilySpotPriceHistory: async function(family) {
-				self = this;
+				const self = this;
+				const quotaCode = FAMILIES[family].spotQuotaCode;
 
-				const result = { [family]: [] };
+				const result = { [family]: [], failures: self.discoveryFailures(family) };
 
-				for (let region of Object.keys(FAMILYREGIONS[family])) {
-					const instanceTypes = Object.keys(FAMILIES[family].instances).reduce((names, name) => {
-						if (!QUOTAS?.[region]?.[FAMILIES[family].spotQuotaCode]) {
-							return names;
-						}
+				const byRegion = await Promise.all(self.deployedRegionsFor(family).map(async (region) => {
+					const quota = QUOTAS?.[region]?.[quotaCode];
 
-						if (FAMILIES[family].instances[name][1] <= QUOTAS[region][FAMILIES[family].spotQuotaCode]) {
-							names.push(name);
-						}
+					if (!quota) {
+						return null;
+					}
 
-						return names;
-					}, []);
+					const instanceTypes = Object.keys(FAMILIES[family].instances)
+						.filter(name => FAMILIES[family].instances[name][1] <= quota);
 
 					let price = await Promise.all(instanceTypes.map((name) => {
-						return self.getSpotPriceHistory(name, region).then((data) => {
+						const label = `Spot price for ${name} in ${region}`;
+
+						return self.withTimeout(self.getSpotPriceHistory(name, region), self.lookupTimeoutMs, label).then((data) => {
+							// getSpotPriceHistory resolves its failures as Error objects rather than rejecting.
+							if (data instanceof Error) {
+								throw data;
+							}
+
 							data.instanceType = name;
-							data.limit = Math.floor(QUOTAS[region][FAMILIES[family].spotQuotaCode] / FAMILIES[family].instances[name][1]);
+							data.limit = Math.floor(quota / FAMILIES[family].instances[name][1]);
 
 							return data;
+						}).catch((err) => {
+							console.error(`[!] ${label} failed:`, err);
+							result.failures.push(`${name} in ${region}: ${err?.message ?? err}`);
+
+							return null;
 						});
 					}));
 
-					price = price.reduce((all, current) => {
-						if (!!current.price) {
-							all.push(current);
-						}
+					price = price
+						.filter(current => !!current?.price)
+						.sort((a, b) => a.price - b.price);
 
-						return all;
-					}, []).sort((a, b) => a.price - b.price);
+					return (price.length > 0) ? { region, quota, instances: price } : null;
+				}));
 
-					if (price.length > 0) {
-						result[family].push({
-							region,
-							quota: QUOTAS[region][FAMILIES[family].spotQuotaCode],
-							instances: price
-						});
-					}
-				}
+				result[family] = byRegion.filter(option => !!option);
 
 				return result;
 			},
@@ -158,6 +192,10 @@ angular
 
 				var regions = this.clients;
 				if (!!forceRegion) {
+					if (!this.clients[forceRegion]) {
+						return Promise.resolve(new Error(`NPK is not deployed in ${forceRegion}`));
+					}
+
 					regions = [this.clients[forceRegion]]
 				}
 				
@@ -166,7 +204,7 @@ angular
 				for (let name in regions) {
 					promises.push(new Promise(function(resolve, reject) {
 						if (typeof self.spotPriceHistory[regions[name].config.region][instanceType] != "undefined") {
-							resolve(self.spotPriceHistory[regions[name].config.region][instanceType]);
+							return resolve(self.spotPriceHistory[regions[name].config.region][instanceType]);
 						}
 
 						regions[name].describeSpotPriceHistory({
@@ -179,8 +217,10 @@ angular
 								"Linux/UNIX (Amazon VPC)"
 							]
 						}, function (err, data) {
+							// Return here: falling through cached the failed lookup's null as if it
+							// were a result, and every later lookup of this type then failed too.
 							if (err) {
-								reject(err);
+								return reject(err);
 							}
 
 							self.spotPriceHistory[regions[name].config.region][instanceType] = data;
