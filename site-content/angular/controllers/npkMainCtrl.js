@@ -751,6 +751,10 @@ angular
 
     $scope.instanceOptions = [];
 
+    // Price lookups that failed on the last load, shown under the GPU Family list. Without
+    // this, a failed lookup is indistinguishable from having no quota.
+    $scope.pricingFailures = [];
+
     $scope.families = FAMILIES;
     $scope.familyRegions = FAMILYREGIONS;
 
@@ -792,54 +796,74 @@ angular
 
       $scope.settingOptions = true;
       $scope.instanceOptions = [];
+      $scope.pricingFailures = [];
 
       // Capture the model this run was started for; a toggle mid-flight must not have
       // its results overwritten by the previous model's in-flight lookups.
       const model = $scope.provisioningModel;
 
-      await Promise.all(Object.keys(FAMILIES).map(async (gpu) => {
+      try {
+        await Promise.all(Object.keys(FAMILIES).map(async (gpu) => {
 
-        return pricingSvc.getFamilyPricing(gpu, model).then((data) => {
+          return pricingSvc.getFamilyPricing(gpu, model).then((data) => {
 
-          if (model != $scope.provisioningModel) {
-            return false;
-          }
+            if (model != $scope.provisioningModel) {
+              return false;
+            }
 
-          if (data[gpu].length > 0) {
-            const cheapest = data[gpu].reduce((cheapest, option) => {
-              option.instances.forEach(instance => {
-                  if (cheapest == 0 || instance.price < cheapest) {
-                    cheapest = instance.price;
-                  }
+            (data.failures ?? []).forEach(failure => $scope.pricingFailures.push(failure));
+
+            if (data[gpu].length > 0) {
+              const cheapest = data[gpu].reduce((cheapest, option) => {
+                option.instances.forEach(instance => {
+                    if (cheapest == 0 || instance.price < cheapest) {
+                      cheapest = instance.price;
+                    }
+                });
+
+                return cheapest;
+              }, 0);
+
+              const effectiveness = (!pricingSvc.gpuSpeeds?.[gpu]?.[$scope.hashType] || !cheapest) ?
+                0 : pricingSvc.gpuSpeeds[gpu][$scope.hashType] / cheapest;
+
+              $scope.instanceOptions.push({
+                gpu,
+                cost: data[gpu],
+                performance: pricingSvc.gpuSpeeds?.[gpu]?.[$scope.hashType] ?? 0,
+                cheapest,
+                effectiveness
               });
 
-              return cheapest;
-            }, 0);
-
-            const effectiveness = (!pricingSvc.gpuSpeeds?.[gpu]?.[$scope.hashType] || !cheapest) ?
-              0 : pricingSvc.gpuSpeeds[gpu][$scope.hashType] / cheapest;
-
-            $scope.instanceOptions.push({
-              gpu,
-              cost: data[gpu],
-              performance: pricingSvc.gpuSpeeds?.[gpu]?.[$scope.hashType] ?? 0,
-              cheapest,
-              effectiveness
-            });
-
-            // On-Demand prices resolve from a local constant rather than the network, so
-            // this can land in a tighter tick than the spot path ever did.
-            if (!$scope.$$phase) {
-              $scope.$digest();
+              // On-Demand prices resolve from a local constant rather than the network, so
+              // this can land in a tighter tick than the spot path ever did.
+              if (!$scope.$$phase) {
+                $scope.$digest();
+              }
             }
-          }
-        });
-      }));
+          }).catch((err) => {
+            // Each family settles on its own. One that throws must not reject the Promise.all,
+            // or the spinner below never clears and 'settingOptions' turns away every retry.
+            console.error(`[!] Unable to load ${model} pricing for ${gpu}:`, err);
+
+            if (model == $scope.provisioningModel) {
+              $scope.pricingFailures.push(`${gpu}: ${err?.message ?? err}`);
+            }
+          });
+        }));
+      } finally {
+        $scope.settingOptions = false;
+      }
+
+      // The model was switched while this run was in flight. This run discarded its results,
+      // and the guard above turned the switch's own call away, so go again for the new model.
+      if (model != $scope.provisioningModel) {
+        return $scope.getInstanceOptions();
+      }
 
       // Always clear the spinner, even when nothing came back. A zero On-Demand quota is
       // common, and an empty list is a real answer; a permanent spinner isn't.
       $scope.pricesLoaded = true;
-      $scope.settingOptions = false;
 
       if (!$scope.$$phase) {
         $scope.$digest();

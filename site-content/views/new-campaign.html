@@ -100,11 +100,22 @@
 
                     <!-- Nothing to show. Most often a zero On-Demand quota, which is the
                          default on new accounts and is a separate limit from Spot. -->
-                    <div class="card-body bg-dark p-2 text-center text-warning" style="font-size: 12px;" ng-show="pricesLoaded && instanceOptions.length == 0">
+                    <div class="card-body bg-dark p-2 text-center text-warning" style="font-size: 12px;" ng-show="pricesLoaded && instanceOptions.length == 0 && pricingFailures.length == 0">
                       No GPU instances are available to you with your current
                       <span ng-if="provisioningModel == 'on-demand'">On-Demand</span><span ng-if="provisioningModel == 'spot'">Spot</span>
                       quota.<br />
                       <a href="#/quota" class="text-warning"><u>Review your quotas</u></a>
+                    </div>
+
+                    <!-- Some price lookups failed, so options may be missing for a reason other than quota. -->
+                    <div class="card-body bg-dark p-2 text-left text-warning" style="font-size: 12px;" ng-show="pricesLoaded && pricingFailures.length > 0">
+                      <span ng-if="instanceOptions.length == 0">Prices could not be loaded, so no GPU families can be shown.</span>
+                      <span ng-if="instanceOptions.length > 0">Some prices could not be loaded, so options may be missing.</span>
+                      {{ pricingFailures.length }} lookup(s) failed:
+                      <ul class="mb-0 pl-3">
+                        <li ng-repeat="failure in pricingFailures | limitTo:5 track by $index">{{ failure }}</li>
+                      </ul>
+                      <span ng-if="pricingFailures.length > 5">Full details are in the browser console.</span>
                     </div>
 
                     <!-- best -->
