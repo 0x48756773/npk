@@ -518,11 +518,19 @@ separately.
   lookups are capped at 20s and run per region in parallel, and failures are listed under the GPU
   Family card. Before, a failure looked the same as having no quota. Both models now price only
   regions in `REGIONS`; the On-Demand list used to offer regions NPK isn't deployed in. The
-  production case was the first one, confirmed from the browser console. The discovery code had
-  not changed since it last worked, so its lookups had failed or come back short. `bin/index.js`
-  now follows `NextToken` on `DescribeInstanceTypeOfferings` and includes the error in its
-  per-region message. A family that ends up with no regions is reported at deploy time, and on the
-  GPU Family card instead of being silently hidden.
+  production case was the first one, confirmed from the browser console. `bin/index.js` now
+  follows `NextToken` on `DescribeInstanceTypeOfferings` and includes the error in its per-region
+  message. A family that ends up with no regions is reported at deploy time, and on the GPU Family
+  card instead of being silently hidden. That report then named the family: **Radeon Pro V520
+  (g4ad)**. Every region answered, and none listed a g4ad size. AWS is reported to have restricted
+  new g4ad launches from 2026-09-01 ahead of retiring it, so the family was removed from
+  `gpu_instance_families.json`. Its benchmark speeds stay in `pricingSvc.js` as inert data.
+- **Dozens of sizes were missing from the On-Demand list.** `getOnDemandPrices()` logged ~60
+  failures per deploy without the error, and each unpriced size was silently left out of the
+  On-Demand options for that region (Spot and billing are unaffected). Throttled Pricing calls
+  are now retried with backoff (`retryWhenThrottled()`, up to 6 attempts), failures log the AWS
+  error, and a summary line counts what is still unpriced. The cause was not confirmed when this
+  was written. Throttling fits the scattered pattern; the next deploy's log will say.
 
 Also fixed while in the area: the `Edit` tooling silently rewrote several files to CRLF.
 `.gitattributes` pins `*.sh` and `*.tpl` to `eol=lf` precisely because a CRLF in userdata fails
