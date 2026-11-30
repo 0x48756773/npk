@@ -628,15 +628,6 @@ Then the queue, which is entirely new:
   campaign duration + 15 minutes, not unbounded. **A periodic sweeper for `active`
   reservations tagged `CampaignId` whose campaign is no longer running would close this**, and
   is the highest-value remaining gap.
-- **Subnet CIDRs depend on how many AZs a region has.** `vpc.libsonnet` sizes every subnet in a
-  region from its AZ count (`log2map`). When a region gains an AZ and the count crosses 1→2, 3→4
-  or 7→8, every subnet there changes size and has to be replaced. Terraform creates the new AZ's
-  subnet before the old ones are gone, and the apply fails with `InvalidSubnet.Conflict`. This
-  happened in 2026-11 when eu-west-2 gained eu-west-2d. A second `npm run update` converged,
-  because the first had already replaced the old subnets. If instances are running in a subnet
-  when this happens, the replacement itself fails. A durable fix would have `bin/index.js` read
-  the existing subnets' CIDRs and give a new AZ a free block of the same size, instead of
-  recomputing the whole layout.
 - **Launch-template orphans.** Templates are deleted when the monitor sees a fleet reach a
   terminal state and when `delete_campaign` runs. A fleet that ages past the monitor's 24h
   window without reaching a terminal state leaves its template behind. Harmless and free,
