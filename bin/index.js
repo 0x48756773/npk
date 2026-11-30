@@ -9,6 +9,8 @@ const { exec } = require("child_process");
 const { Sonnet } = require("@c6fc/sonnetry");
 const { Jsonnet } = require("@hanazuki/node-jsonnet");
 
+const subnetLayout = require("./subnet_layout.js");
+
 const sonnetry = new Sonnet({
 	renderPath: './render-npk',
 	cleanBeforeRender: true
@@ -132,9 +134,23 @@ async function deploy(skipInit, autoApprove) {
 		}
 	}
 
-	console.log("\n[*] All prerequisites finished. Generating infrastructure configurations.");
-
 	Object.assign(validatedSettings, computedQuotas);
+
+	// Runs here rather than in getAZsWithQuota() so that it only looks at the regions left
+	// after 'useRegions' has been applied.
+	const layout = await resolveSubnetLayouts(validatedSettings.regions);
+
+	if (layout === false) {
+		return false;
+	}
+
+	// An AZ that couldn't be given a subnet is dropped from the region entirely, so nothing
+	// downstream (lambda env, npk_config.js) refers to a subnet that doesn't exist.
+	validatedSettings.regions = layout.regions;
+	validatedSettings.vpcCidr = subnetLayout.NPK_VPC_CIDR;
+	validatedSettings.subnetCidrs = layout.subnetCidrs;
+
+	console.log("\n[*] All prerequisites finished. Generating infrastructure configurations.");
 
 	sonnetry.export('validatedSettings', validatedSettings);
 
@@ -319,7 +335,83 @@ async function getAZsWithQuota() {
 
 	console.log("[+] Retrieved availability zones.");
 
-	return result;	
+	return result;
+}
+
+// Works out each region's subnet CIDRs from what is already deployed. See subnet_layout.js for
+// the rules and for why a subnet's CIDR must never be recomputed.
+//
+// Unlike the lookups above, a failure here is fatal. Carrying on would mean treating a deployed
+// region as fresh, which renumbers its subnets and forces Terraform to replace every one.
+async function resolveSubnetLayouts(regions) {
+
+	const aws = sonnetry.aws;
+
+	const result = { regions: {}, subnetCidrs: {} };
+	const failures = [];
+
+	await Promise.all(Object.keys(regions).map(async (region) => {
+		const azs = regions[region];
+
+		try {
+			const ec2 = new aws.EC2({ region });
+
+			const vpcs = await ec2.describeVpcs({
+				Filters: [{ Name: "tag:Name", Values: [subnetLayout.vpcName(region)] }]
+			}).promise();
+
+			const vpc = subnetLayout.selectNpkVpc(region, vpcs.Vpcs);
+			const existing = (vpc === null) ? [] : subnetLayout.existingSubnets(region, await describeAllSubnets(ec2, vpc.VpcId));
+
+			const plan = subnetLayout.planSubnetLayout({
+				vpcCidr: subnetLayout.NPK_VPC_CIDR,
+				azs,
+				existing
+			});
+
+			if (plan.added.length > 0) {
+				console.log(`[*] ${region}: ${(vpc === null) ? "new VPC" : "new AZ"} subnets `
+					+ plan.added.map(az => `${az} ${plan.cidrs[az]}`).join(", "));
+			}
+
+			plan.skipped.forEach((az) => {
+				console.log(`[!] ${region}: no free /${plan.prefix} left in ${subnetLayout.NPK_VPC_CIDR} for ${az}. `
+					+ `Skipping that AZ; campaigns in ${region} will run in its other zones.`);
+			});
+
+			result.regions[region] = azs.filter(az => plan.skipped.indexOf(az) == -1);
+			result.subnetCidrs[region] = plan.cidrs;
+
+		} catch (e) {
+			failures.push(region);
+			console.log(`[!] Unable to work out the subnet layout for ${region}. ${e.message ?? e}`);
+		}
+	}));
+
+	if (failures.length > 0) {
+		console.log("[!] Refusing to continue: guessing a region's subnets would renumber the ones already deployed there.");
+		return false;
+	}
+
+	console.log("[+] Resolved subnet layouts.");
+
+	return result;
+}
+
+async function describeAllSubnets(ec2, vpcId) {
+	const subnets = [];
+	let nextToken;
+
+	do {
+		const page = await ec2.describeSubnets(Object.assign({
+			Filters: [{ Name: "vpc-id", Values: [vpcId] }]
+		}, nextToken ? { NextToken: nextToken } : {})).promise();
+
+		subnets.push(...page.Subnets);
+		nextToken = page.NextToken;
+	} while (nextToken);
+
+	return subnets;
 }
 
 // On-Demand rates are published, flat, and change rarely, so they're resolved once at deploy

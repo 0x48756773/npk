@@ -1,15 +1,20 @@
 {
-	base_vpc(basename, region, cidr, azs, baseendpoints):: {
+	// subnetCidrs maps each AZ in 'azs' to its subnet's CIDR, as resolved by bin/index.js from
+	// what's already deployed (see bin/subnet_layout.js). Don't derive it here from the AZ count
+	// or position: that resizes every subnet in a region when AWS adds an AZ, and Terraform can't
+	// replace them without colliding (InvalidSubnet.Conflict).
+	base_vpc(basename, region, cidr, azs, baseendpoints, subnetCidrs):: {
 
 		// Overload the name for scalability.
 		local name = "%s-%s" % [basename, region],
 		local provider = "aws.%s" % [region],
 		local vpc_id = "${aws_vpc.%s.id}" % [name],
 
-		// Since Jsonnet doesn't have a log2(), we need to do some hackery.
-		// This only works up to 17, but that should be more than plenty.
-		local log2map = [0, 1, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 5],
-		local segments = log2map[std.length(azs)],
+		local subnetCidr(az) =
+			if std.objectHas(subnetCidrs, az) then
+				subnetCidrs[az]
+			else
+				error ("No subnet CIDR was resolved for %s in %s. bin/index.js must supply one for every AZ." % [az, region]),
 
 		local gatewayEndpoints = ["s3", "dynamodb"],
 
@@ -35,7 +40,7 @@
 			aws_subnet: {
 				["%s-subnet-%s" % [name, azs[i]]]: {
 					provider: provider,
-					cidr_block: "${cidrsubnet(aws_vpc.%s.cidr_block, %d, %d)}" % [name, segments, i],
+					cidr_block: subnetCidr(azs[i]),
 					availability_zone: azs[i],
 					vpc_id: vpc_id,
 
@@ -152,7 +157,7 @@
 			}
 		})
 	},
-	public_vpc(basename, region, cidr, azs, baseendpoints):: $.base_vpc(basename, region, cidr, azs, baseendpoints) + {
+	public_vpc(basename, region, cidr, azs, baseendpoints, subnetCidrs):: $.base_vpc(basename, region, cidr, azs, baseendpoints, subnetCidrs) + {
 		// Overload the name for scalability.
 		local name = "%s-%s" % [basename, region],
 		local provider = "aws.%s" % [region],

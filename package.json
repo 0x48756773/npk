@@ -7,7 +7,8 @@
     "deploy": "node bin/index.js deploy",
     "configure": "node bin/index.js deploy -i",
     "update": "node bin/index.js deploy",
-    "destroy": "node bin/index.js destroy"
+    "destroy": "node bin/index.js destroy",
+    "test": "node bin/subnet_layout.test.js"
   },
   "repository": {
     "type": "git",

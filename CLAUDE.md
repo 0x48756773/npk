@@ -17,7 +17,8 @@ npk-settings.json ─┐
                    ├─> bin/index.js ─> validatedSettings (extVar)
 AWS live lookups ──┘                        │
   (quotas, AZs, instance                    v
-   offerings, On-Demand prices)      terraform.jsonnet + jsonnet/*.libsonnet
+   offerings, On-Demand prices,      terraform.jsonnet + jsonnet/*.libsonnet
+   existing subnets)
                                             │
                                             ├─> render-npk/*.tf.json ─> terraform apply
                                             ├─> lambda_functions/*/accountDetails.json
@@ -45,6 +46,50 @@ which replaces the old practice of maintaining a separate `cloudshell_install_de
 The script is **sourced, not executed** — it sets `PS1` and leaves the shell inside the repo
 directory. It therefore must never call `exit` or `set -e`; either would kill the user's
 CloudShell session. Failure paths `return` instead.
+
+### Subnet layout is read back, not computed
+
+Every region's NPK VPC is `172.21.16.0/20`, with one subnet per AZ. A subnet's CIDR can't
+change in place: Terraform replaces the subnet, and the replacement either collides with one
+that hasn't been destroyed yet (`InvalidSubnet.Conflict`) or can't happen at all because
+instances are running in the old one.
+
+`vpc.libsonnet` used to give each AZ `cidrsubnet(vpc, log2map[azCount], position)`. When AWS
+added an AZ and a region's count crossed 1→2, 3→4 or 7→8, every subnet in that region changed
+size. That happened in 2026-11 when eu-west-2 gained eu-west-2d: the new `/23` overlapped
+eu-west-2b's `/22` and the deploy failed. A second `npm run update` converged only because the
+first had already replaced the old subnets.
+
+Now `bin/index.js` (`resolveSubnetLayouts()`) looks up each region's VPC (tag `Name` =
+`npk-<region>`) and its subnets, and `bin/subnet_layout.js` decides every AZ's CIDR:
+
+- An AZ that already has a subnet (tag `Name` = `npk-<region>-subnet-<az>`) keeps that exact
+  CIDR.
+- A new AZ gets the lowest free block that is the same size as the region's existing subnets.
+  Every subnet in the VPC counts as occupied, including one whose AZ is being dropped in the
+  same apply, because Terraform doesn't order that destroy before the create.
+- A region with no NPK subnets yet gets `/24`s, which don't depend on the AZ count. That is
+  room for 16 AZs.
+- A new AZ that doesn't fit is skipped with a `[!]` line and removed from that region's AZ
+  list, so nothing downstream refers to a subnet that doesn't exist. A region deployed under
+  the old formula always has room for at least one more AZ. A 1-, 3- or 7-AZ region has room
+  for exactly one.
+
+The result reaches Jsonnet as `validatedSettings.vpcCidr` and `validatedSettings.subnetCidrs`
+(`{ region: { az: cidr } }`), and `vpc.libsonnet` emits those values as literals. Terraform
+resource names didn't change, and for every region deployed under the old formula the
+literals equal the values already in state, so the switch should plan zero subnet changes.
+That has not yet been confirmed against a live account: the first `npm run update` after this
+change should show no `aws_subnet` in the plan except for genuinely new AZs.
+
+**A failed lookup aborts the deploy.** Every other lookup in `bin/index.js` is non-fatal, but
+treating a deployed region as fresh would renumber its subnets, which is the failure this
+exists to prevent. The same goes for an ambiguous answer: two VPCs tagged `npk-<region>`, a VPC
+with a different CIDR, or two subnets claiming one AZ.
+
+`npm test` runs `bin/subnet_layout.test.js`, which replays the old formula for 1–16 AZs and
+checks each comes back unchanged. It also covers the three transitions, fresh regions and
+running out of room. It has no dependencies.
 
 ### Campaign lifecycle
 
@@ -644,3 +689,5 @@ campaign first and extrapolate from the reported `%` rate before committing to a
 - Anything that both a Lambda and a node need to agree on (the fleet wait vs the monitor
   grace, the claim lease vs the function timeout) has its counterpart named in a comment at
   both ends. Keep that up — these values only work as a set.
+- **Never derive a subnet's CIDR from something AWS can change**, such as how many AZs a region
+  has. A deployed subnet keeps its CIDR. See "Subnet layout is read back, not computed".
